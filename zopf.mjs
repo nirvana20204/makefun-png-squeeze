@@ -559,11 +559,12 @@ function parseOnce(data, costs, maxChain, scratch, cache, mode) {
       if (best < MIN_MATCH) continue;
     }
     if (best < MIN_MATCH) continue;
+    const steps = segCount[i];
     let s = 0;
     for (let k = 0; k < nCand; k++) {
       const l = CANDIDATE_LENGTHS[k];
       if (l > best) break;
-      while (s + 1 < segCount[i] && segLo[base + s + 1] <= l) s += 1;
+      while (s + 1 < steps && segLo[base + s + 1] <= l) s += 1;
       const d = segDist[base + s];
       const mc = c + lenCost[l] + distCost[d];
       const t = i + l;
@@ -575,7 +576,7 @@ function parseOnce(data, costs, maxChain, scratch, cache, mode) {
     }
     s = 0;
     for (let l = Math.max(MIN_MATCH, best - 3); l <= best; l++) {
-      while (s + 1 < segCount[i] && segLo[base + s + 1] <= l) s += 1;
+      while (s + 1 < steps && segLo[base + s + 1] <= l) s += 1;
       const d = segDist[base + s];
       const mc = c + lenCost[l] + distCost[d];
       const t = i + l;

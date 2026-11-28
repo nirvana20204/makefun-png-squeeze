@@ -93,9 +93,9 @@ function squeeze(raw) {
  * never by the clock, so two runs on the same set write the same file.
  */
 function effortFor(bytes) {
-  if (bytes <= 1_100_000) return { iterations: 5, maxChain: 112 };
-  if (bytes <= 1_800_000) return { iterations: 4, maxChain: 80 };
-  return { iterations: 4, maxChain: 80 };
+  if (bytes <= 1_100_000) return { iterations: 6, maxChain: 160 };
+  if (bytes <= 1_800_000) return { iterations: 5, maxChain: 144 };
+  return { iterations: 5, maxChain: 128 };
 }
 
 /** What the image can be written as: grey, grey+alpha, palette, RGB or RGBA, whichever is smallest. */
