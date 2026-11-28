@@ -1,8 +1,10 @@
 // A zopfli-style deflate, in plain JavaScript and by the standard library only: LZ77 matches found in
 // hash chains, an optimal parse (dynamic programming over the match lengths, priced by the previous
 // round's Huffman statistics), dynamic blocks measured against fixed ones, length-limited Huffman
-// trees by package-merge, and a handful of block splits tried at the end. No dependencies, no clock,
-// no randomness: the same bytes in always write the same bytes out.
+// trees by package-merge, and block boundaries found by a small dynamic program at the end. The
+// matches do not depend on the prices, so the first pass records them and the later passes read the
+// record instead of walking the chains again — the same parse, about twice as fast per extra round.
+// No dependencies, no clock, no randomness: the same bytes in always write the same bytes out.
 //
 // The interface is one function, zopfDeflate(data, options) -> Uint8Array, a zlib stream (header,
 // deflate blocks, Adler-32) of `data`, or null when the search gives nothing (the caller then keeps
@@ -410,14 +412,19 @@ function tokensOf(parse, data) {
   return { len, dist, lit, pos, count };
 }
 
-/** Encode a token list as a zlib stream, one block, or `splits` blocks of near-equal size. */
-function encode(tokens, data, splits) {
+/**
+ * Encode a token list as a zlib stream: one block, `splits` blocks of near-equal size, or the blocks
+ * the given token boundaries name.
+ */
+function encode(tokens, data, splits, explicit = null) {
   const bits = new BitWriter(Math.max(1024, (data.length >>> 2) + 1024));
   bits.put(0x78, 8);
   bits.put(0xda, 8);
   const n = tokens.count;
   const bounds = [0];
-  if (splits > 1) {
+  if (explicit) {
+    for (const b of explicit) if (b > bounds[bounds.length - 1] && b < n) bounds.push(b);
+  } else if (splits > 1) {
     const total = data.length;
     let k = 0;
     for (let s = 1; s < splits; s++) {
@@ -464,21 +471,34 @@ function entropyCosts(counts, out) {
 
 /**
  * One optimal parse of `data` under `costs`: at every position the cheapest of a literal and every
- * match length reachable from the hash chain, found by dynamic programming from the end of the file
- * backwards in cost, forwards in position.
+ * match length reachable from the hash chain, found by dynamic programming forwards in position.
+ *
+ * The matches do not depend on the prices, so the first pass records them (`cache`) as a short list
+ * of (from-length, distance) steps per position and the later passes read that list instead of
+ * walking the chains again: the same parse, roughly twice as fast after the first round.
+ * mode: 'fill' walks and records, 'cached' reads the record, 'walk' walks and ignores the record.
  */
-function parseOnce(data, costs, maxChain, scratch) {
+function parseOnce(data, costs, maxChain, scratch, cache, mode) {
   const n = data.length;
-  const { cost, plen, pdist, sublen, head, prev, view } = scratch;
+  const { cost, plen, pdist, head, prev, view } = scratch;
   cost.fill(INF);
-  head.fill(-1);
-  prev.fill(-1);
   cost[0] = 0;
+  const walk = mode !== 'cached';
+  if (walk) {
+    head.fill(-1);
+    prev.fill(-1);
+  }
+  const record = mode === 'fill';
+  const segLo = cache.segLo;
+  const segDist = cache.segDist;
+  const segCount = cache.segCount;
+  const longest = cache.longest;
   const litCost = costs.lit;
   const lenCost = costs.len;
   const distCost = costs.dist;
+  const nCand = CANDIDATE_LENGTHS.length;
   for (let i = 0; i < n; i++) {
-    if (i + 4 <= n) {
+    if (walk && i + 4 <= n) {
       const h = hashAt(data, i);
       prev[i] = head[h];
       head[h] = i;
@@ -493,47 +513,76 @@ function parseOnce(data, costs, maxChain, scratch) {
       pdist[i + 1] = 0;
     }
     if (i + MIN_MATCH > n) continue;
-    const maxLen = Math.min(MAX_MATCH, n - i);
-    let best = MIN_MATCH - 1;
-    let p = prev[i];
-    let chain = maxChain;
-    const limit = i > WINDOW ? i - WINDOW : 0;
-    while (p >= limit && chain > 0) {
-      chain -= 1;
-      if (data[p + best] === data[i + best]) {
-        // Four bytes at a time through a DataView: the runs in filtered rows are long, and the
-        // byte-at-a-time walk was the whole cost of the search.
-        let l = 0;
-        while (l + 4 <= maxLen && view.getUint32(p + l, true) === view.getUint32(i + l, true)) l += 4;
-        while (l < maxLen && data[p + l] === data[i + l]) l += 1;
-        if (l > best) {
-          const d = i - p;
-          for (let k = best + 1; k <= l; k++) sublen[k] = d;
-          best = l;
-          if (l >= maxLen) break;
+    const base = i * 4;
+    let best;
+    if (walk) {
+      const maxLen = Math.min(MAX_MATCH, n - i);
+      best = MIN_MATCH - 1;
+      let p = prev[i];
+      let chain = maxChain;
+      const limit = i > WINDOW ? i - WINDOW : 0;
+      let cnt = 0;
+      while (p >= limit && chain > 0) {
+        chain -= 1;
+        if (data[p + best] === data[i + best]) {
+          // Four bytes at a time: the runs in filtered rows are long, and comparing byte by byte
+          // was the whole cost of the search.
+          let l = 0;
+          while (l + 4 <= maxLen && view.getUint32(p + l, true) === view.getUint32(i + l, true)) l += 4;
+          while (l < maxLen && data[p + l] === data[i + l]) l += 1;
+          if (l > best) {
+            const d = i - p;
+            {
+              if (cnt < 4) {
+                segLo[base + cnt] = best + 1;
+                segDist[base + cnt] = d;
+                cnt += 1;
+              } else {
+                // Full: the last step stretches back over the previous one (a longer match's distance
+                // is good for every shorter length) and the newest step takes its place. Dropping a
+                // step towards the longer matches keeps every length covered by a match that holds.
+                segDist[base + 2] = segDist[base + 3];
+                segLo[base + 3] = best + 1;
+                segDist[base + 3] = d;
+              }
+            }
+            best = l;
+            if (l >= maxLen) break;
+          }
         }
+        p = prev[p];
       }
-      p = prev[p];
+      segCount[i] = cnt;
+      longest[i] = best >= MIN_MATCH ? best : 0;
+    } else {
+      best = longest[i];
+      if (best < MIN_MATCH) continue;
     }
     if (best < MIN_MATCH) continue;
-    for (let k = 0; k < CANDIDATE_LENGTHS.length; k++) {
+    let s = 0;
+    for (let k = 0; k < nCand; k++) {
       const l = CANDIDATE_LENGTHS[k];
       if (l > best) break;
-      const mc = c + lenCost[l] + distCost[sublen[l]];
+      while (s + 1 < segCount[i] && segLo[base + s + 1] <= l) s += 1;
+      const d = segDist[base + s];
+      const mc = c + lenCost[l] + distCost[d];
       const t = i + l;
       if (mc < cost[t]) {
         cost[t] = mc;
         plen[t] = l;
-        pdist[t] = sublen[l];
+        pdist[t] = d;
       }
     }
+    s = 0;
     for (let l = Math.max(MIN_MATCH, best - 3); l <= best; l++) {
-      const mc = c + lenCost[l] + distCost[sublen[l]];
+      while (s + 1 < segCount[i] && segLo[base + s + 1] <= l) s += 1;
+      const d = segDist[base + s];
+      const mc = c + lenCost[l] + distCost[d];
       const t = i + l;
       if (mc < cost[t]) {
         cost[t] = mc;
         plen[t] = l;
-        pdist[t] = sublen[l];
+        pdist[t] = d;
       }
     }
   }
@@ -552,12 +601,11 @@ function parseOnce(data, costs, maxChain, scratch) {
 
 /** The lengths the parse prices at every position: all short ones, then a spread of longer ones. */
 const CANDIDATE_LENGTHS = (() => {
+  // Every short length (the ones that carry most of the parse) and a spread above them: pricing
+  // every length up to 258 costs a third more time for a few tenths of a percent.
   const set = new Set();
-  for (let l = MIN_MATCH; l <= 32; l++) set.add(l);
-  for (let l = 40; l <= 128; l += 8) set.add(l);
-  for (let l = 144; l < MAX_MATCH; l += 16) set.add(l);
-  for (let c = 0; c < 29; c++) set.add(LEN_BASE[c]);
-  set.add(MAX_MATCH);
+  for (let l = MIN_MATCH; l <= 18; l++) set.add(l);
+  for (const l of [22, 26, 30, 36, 44, 52, 64, 80, 96, 128, 160, 192, 258]) set.add(l);
   return Int32Array.from([...set].filter((l) => l >= MIN_MATCH && l <= MAX_MATCH).sort((a, b) => a - b));
 })();
 
@@ -601,25 +649,169 @@ function costsFrom(parse, tokens, costs, distCodeCost) {
   }
 }
 
+/** Sum of the length/distance extra bits of a token span, and the symbol counts of the span. */
+function spanStats(tokens, from, to, lit, dist) {
+  let extra = 0;
+  for (let k = from; k < to; k++) {
+    const L = tokens.len[k];
+    if (L === 0) lit[tokens.lit[k]] += 1;
+    else {
+      const lc = LEN_CODE[L];
+      const dc = DIST_CODE[tokens.dist[k]];
+      lit[257 + lc] += 1;
+      dist[dc] += 1;
+      extra += LEN_EXTRA[lc] + DIST_EXTRA[dc];
+    }
+  }
+  lit[256] += 1;
+  return extra;
+}
+
+/** Rough cost in bits of a block whose symbol counts are `lit`/`dist`, plus `extra` extra bits. */
+function blockCost(lit, dist, extra) {
+  let total = 0;
+  let cost = 0;
+  for (let i = 0; i < 286; i++) total += lit[i];
+  const base = Math.log2(total + 1);
+  let used = 0;
+  for (let i = 0; i < 286; i++) {
+    const c = lit[i];
+    if (c > 0) {
+      cost += c * (base - Math.log2(c));
+      used += 1;
+    }
+  }
+  let totalD = 0;
+  for (let i = 0; i < 30; i++) totalD += dist[i];
+  if (totalD > 0) {
+    const baseD = Math.log2(totalD + 1);
+    for (let i = 0; i < 30; i++) {
+      const c = dist[i];
+      if (c > 0) {
+        cost += c * (baseD - Math.log2(c));
+        used += 1;
+      }
+    }
+  }
+  // The tree itself: 3 + 5 + 5 + 4 bits of counts, three bits a code length, the run codes.
+  return cost + extra + 30 + 3 * (used + 4);
+}
+
+/**
+ * The block boundaries that look cheapest: the token stream is cut into ~48 candidate points, the
+ * price of every span is estimated from its own symbol counts, and a small dynamic program picks the
+ * split of at most `maxBlocks` blocks that adds up cheapest. This is zopfli's block splitting in
+ * miniature: the boundaries are then written out with real trees and kept only if they beat what the
+ * equal splits wrote.
+ */
+function dpSplit(tokens, maxBlocks) {
+  const n = tokens.count;
+  if (n < 256) return null;
+  const step = Math.max(64, Math.ceil(n / 48));
+  const idx = [];
+  for (let k = 0; k <= n; k += step) idx.push(k);
+  if (idx[idx.length - 1] !== n) idx.push(n);
+  const m = idx.length;
+  if (m < 3) return null;
+  const lit = new Uint32Array(m * 286);
+  const dist = new Uint32Array(m * 30);
+  const extra = new Float64Array(m);
+  const scratchLit = new Uint32Array(286);
+  const scratchDist = new Uint32Array(30);
+  for (let k = 1; k < m; k++) {
+    lit.copyWithin(k * 286, (k - 1) * 286, k * 286);
+    dist.copyWithin(k * 30, (k - 1) * 30, k * 30);
+    scratchLit.fill(0);
+    scratchDist.fill(0);
+    extra[k] = extra[k - 1] + spanStats(tokens, idx[k - 1], idx[k], scratchLit, scratchDist);
+    const lo = k * 286;
+    for (let i = 0; i < 286; i++) if (scratchLit[i] !== 0) lit[lo + i] += scratchLit[i];
+    const lo2 = k * 30;
+    for (let i = 0; i < 30; i++) if (scratchDist[i] !== 0) dist[lo2 + i] += scratchDist[i];
+  }
+  const spanLit = new Uint32Array(286);
+  const spanDist = new Uint32Array(30);
+  const cost = (i, j) => {
+    spanLit.fill(0);
+    spanDist.fill(0);
+    const a = i * 286;
+    const b = j * 286;
+    for (let x = 0; x < 286; x++) spanLit[x] = lit[b + x] - lit[a + x];
+    const c = i * 30;
+    const d = j * 30;
+    for (let x = 0; x < 30; x++) spanDist[x] = dist[d + x] - dist[c + x];
+    return blockCost(spanLit, spanDist, extra[j] - extra[i]);
+  };
+  const INF = 1e18;
+  const best = [];
+  const from = [];
+  for (let k = 0; k <= maxBlocks; k++) {
+    best.push(new Float64Array(m).fill(INF));
+    from.push(new Int32Array(m).fill(-1));
+  }
+  best[0][0] = 0;
+  for (let k = 1; k <= maxBlocks; k++) {
+    for (let j = 1; j < m; j++) {
+      for (let i = 0; i < j; i++) {
+        const prev = best[k - 1][i];
+        if (prev === INF) continue;
+        const v = prev + cost(i, j);
+        if (v < best[k][j]) {
+          best[k][j] = v;
+          from[k][j] = i;
+        }
+      }
+    }
+  }
+  let bk = -1;
+  let bv = INF;
+  for (let k = 1; k <= maxBlocks; k++) {
+    if (best[k][m - 1] < bv) {
+      bv = best[k][m - 1];
+      bk = k;
+    }
+  }
+  if (bk < 0) return null;
+  const bounds = [];
+  let j = m - 1;
+  let k = bk;
+  while (k > 0 && j > 0) {
+    j = from[k][j];
+    k -= 1;
+    if (j > 0) bounds.push(idx[j]);
+  }
+  bounds.reverse();
+  return bounds.length > 0 ? bounds : null;
+}
+
 /**
  * zopfDeflate: the smallest deflate of `data` this search finds, as a zlib stream.
- * options: { iterations, maxChain } — a budget of work, never of the clock.
+ * options: { iterations, maxChain, finalChain } — a budget of work, never of the clock.
+ *   iterations  how many parses (each re-prices the last one's statistics)
+ *   maxChain    hash-chain candidates walked per position
+ *   finalChain  a deeper walk for the last parse only, when it is given
  */
 export function zopfDeflate(data, options = {}) {
   const n = data.length;
   if (n === 0) return null;
   const iterations = Math.max(1, options.iterations ?? 4);
   const maxChain = Math.max(4, options.maxChain ?? 96);
+  const finalChain = options.finalChain ? Math.max(maxChain, options.finalChain) : 0;
   const scratch = {
     cost: new Float64Array(n + 1),
     plen: new Uint16Array(n + 1),
     pdist: new Uint16Array(n + 1),
-    sublen: new Uint16Array(MAX_MATCH + 1),
     revLen: new Uint16Array(n),
     revDist: new Uint16Array(n),
     head: new Int32Array(1 << 15),
     prev: new Int32Array(n),
     view: new DataView(data.buffer, data.byteOffset, data.length),
+  };
+  const cache = {
+    segLo: new Uint16Array(n * 4),
+    segDist: new Uint16Array(n * 4),
+    segCount: new Uint8Array(n),
+    longest: new Uint16Array(n),
   };
   const costs = makeCosts();
   const distCodeCost = new Float64Array(30);
@@ -628,13 +820,16 @@ export function zopfDeflate(data, options = {}) {
   for (let i = 0; i < n; i++) litFreq[data[i]] += 1;
   litFreq[256] += 1;
   entropyCosts(litFreq, costs.lit);
+  for (let i = 0; i < 30; i++) distCodeCost[i] = 5;
   for (let l = MIN_MATCH; l <= MAX_MATCH; l++) costs.len[l] = costs.lit[257 + LEN_CODE[l]] + LEN_EXTRA[LEN_CODE[l]];
-  for (let d = 1; d <= WINDOW; d++) costs.dist[d] = 5 + DIST_EXTRA[DIST_CODE[d]];
+  for (let d = 1; d <= WINDOW; d++) costs.dist[d] = distCodeCost[DIST_CODE[d]] + DIST_EXTRA[DIST_CODE[d]];
 
   let best = null;
   let bestTokens = null;
   for (let it = 0; it < iterations; it++) {
-    const parse = parseOnce(data, costs, maxChain, scratch);
+    const deepLast = finalChain > 0 && it === iterations - 1;
+    const mode = it === 0 ? 'fill' : deepLast ? 'walk' : 'cached';
+    const parse = parseOnce(data, costs, deepLast ? finalChain : maxChain, scratch, cache, mode);
     if (parse.count === 0) return null;
     const tokens = tokensOf(parse, data);
     const out = encode(tokens, data, 1);
@@ -645,11 +840,17 @@ export function zopfDeflate(data, options = {}) {
     costsFrom(parse, tokens, costs, distCodeCost);
   }
   if (!best) return null;
-  // Splitting the best parse into a few blocks sometimes pays for itself on a long file: the trees
-  // then fit their own half of the data. The tokens are already there, so this costs only the writes.
+  // Splitting the best parse into blocks sometimes pays: the trees then fit their own stretch of the
+  // file. Tried as equal splits and as the boundaries the dynamic program above likes best; the
+  // tokens are already in hand, so this costs only the writes.
   if (n > 65536 && bestTokens) {
     for (const splits of [2, 3, 4, 5, 6]) {
       const out = encode(bestTokens, data, splits);
+      if (out.length < best.length) best = out;
+    }
+    const bounds = dpSplit(bestTokens, 8);
+    if (bounds) {
+      const out = encode(bestTokens, data, 1, bounds);
       if (out.length < best.length) best = out;
     }
   }

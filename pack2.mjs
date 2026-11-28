@@ -39,35 +39,38 @@ function costOf(out, at, byteWidth) {
   return sum;
 }
 
-/** A whole image behind one filter strategy: a fixed type 0..4, or 'min' (each row its cheapest filter). */
-function filterAll(px, width, height, bpp, strategy) {
+/**
+ * An image behind one filter strategy: a fixed type 0..4, or 'min' (each row its cheapest filter).
+ * `stride` keeps only every stride-th row, which is enough to rank strategies against each other,
+ * and `trial` is a row-sized scratch buffer.
+ */
+function filterAll(px, width, height, bpp, strategy, stride = 1, trial = null) {
   const byteWidth = width * bpp;
-  const raw = new Uint8Array((byteWidth + 1) * height);
-  if (strategy !== 'min') {
-    for (let y = 0; y < height; y++) {
-      const cur = px.subarray(y * byteWidth, (y + 1) * byteWidth);
-      const prev = y ? px.subarray((y - 1) * byteWidth, y * byteWidth) : null;
-      raw[y * (byteWidth + 1)] = strategy;
-      filterRow(strategy, cur, prev, raw, y * (byteWidth + 1) + 1, byteWidth, bpp);
-    }
-    return raw;
-  }
-  const trial = new Uint8Array(byteWidth);
-  for (let y = 0; y < height; y++) {
+  const rows = Math.ceil(height / stride);
+  const raw = new Uint8Array((byteWidth + 1) * rows);
+  const scratch = trial ?? new Uint8Array(byteWidth);
+  let at = 0;
+  for (let y = 0; y < height; y += stride) {
     const cur = px.subarray(y * byteWidth, (y + 1) * byteWidth);
     const prev = y ? px.subarray((y - 1) * byteWidth, y * byteWidth) : null;
-    let best = 0;
-    let bestCost = Infinity;
-    for (let kind = 0; kind <= 4; kind++) {
-      filterRow(kind, cur, prev, trial, 0, byteWidth, bpp);
-      const cost = costOf(trial, 0, byteWidth);
-      if (cost < bestCost) {
-        bestCost = cost;
-        best = kind;
-        raw.set(trial, y * (byteWidth + 1) + 1);
+    if (strategy === 'min') {
+      let best = 0;
+      let bestCost = Infinity;
+      for (let kind = 0; kind <= 4; kind++) {
+        filterRow(kind, cur, prev, scratch, 0, byteWidth, bpp);
+        const cost = costOf(scratch, 0, byteWidth);
+        if (cost < bestCost) {
+          bestCost = cost;
+          best = kind;
+          raw.set(scratch, at + 1);
+        }
       }
+      raw[at] = best;
+    } else {
+      raw[at] = strategy;
+      filterRow(strategy, cur, prev, raw, at + 1, byteWidth, bpp);
     }
-    raw[y * (byteWidth + 1)] = best;
+    at += byteWidth + 1;
   }
   return raw;
 }
@@ -80,7 +83,7 @@ function rank(raw) {
   return deflateSync(raw, { level: 6, memLevel: 9, strategy: 0 }).length;
 }
 
-/** The zlib write of `raw` at its highest setting: the fallback zopf has to beat. */
+/** The zlib write of `raw` at its highest setting: only the fallback when zopf finds nothing. */
 function squeeze(raw) {
   return deflateSync(raw, { level: 9, strategy: 0, memLevel: 9, chunkSize: 1 << 18 });
 }
@@ -90,10 +93,9 @@ function squeeze(raw) {
  * never by the clock, so two runs on the same set write the same file.
  */
 function effortFor(bytes) {
-  if (bytes <= 1_100_000) return { iterations: 4, maxChain: 96, lenCap: 48 };
-  if (bytes <= 1_800_000) return { iterations: 3, maxChain: 64, lenCap: 40 };
-  if (bytes <= 2_600_000) return { iterations: 3, maxChain: 48, lenCap: 32 };
-  return { iterations: 2, maxChain: 32, lenCap: 32 };
+  if (bytes <= 1_100_000) return { iterations: 5, maxChain: 112 };
+  if (bytes <= 1_800_000) return { iterations: 4, maxChain: 80 };
+  return { iterations: 4, maxChain: 80 };
 }
 
 /** What the image can be written as: grey, grey+alpha, palette, RGB or RGBA, whichever is smallest. */
@@ -176,37 +178,54 @@ export function pack(rgba, width, height) {
   }
   types.push({ px: new Uint8Array(rgba), bpp: 4, type: 6, pal: null });
 
-  // First pass: each colour type under its per-row least-sum plan, ranked with a quick deflate. Only
-  // the two smallest types are then searched over every filter strategy.
-  const minPlans = types.map((t) => {
-    const raw = filterAll(t.px, width, height, t.bpp, 'min');
-    return { ...t, raw, size: rank(raw), strategy: 'min' };
+  // The colour types are ranked on every second row (the order survives that), then the surviving
+  // type or two is ranked over every filter strategy on the full rows — the strategy choice is the
+  // one worth paying for, since a sampled row stream can favour the wrong filter.
+  const typesRanked = types.map((t) => {
+    const size = rank(filterAll(t.px, width, height, t.bpp, 'min', 2));
+    return { ...t, size };
   });
-  minPlans.sort((a, b) => a.size - b.size || a.type - b.type);
+  typesRanked.sort((a, b) => a.size - b.size || a.type - b.type);
 
-  const ranked = [];
-  for (const t of minPlans.slice(0, 2)) {
-    // A type a clear margin behind on its least-sum plan is not searched over every strategy: the
-    // search costs more than the gap can pay back.
-    if (ranked.length > 0 && t.size > ranked[0].baseSize * 1.05) continue;
-    let pick = { raw: t.raw, size: t.size, strategy: 'min' };
+  // Each surviving type is ranked over every filter strategy, keeping its best two plans: the
+  // quick deflate can prefer one filter while the optimal parse prefers another.
+  const plans = [];
+  for (const t of typesRanked.slice(0, 2)) {
+    // A type a clear margin behind on its least-sum plan is not searched over every strategy.
+    if (plans.length > 0 && t.size > typesRanked[0].size * 1.05) continue;
+    const full = (width * t.bpp + 1) * height;
+    const stride = full <= 2_800_000 ? 1 : 2;
+    let first = { size: rank(filterAll(t.px, width, height, t.bpp, 'min', stride)), strategy: 'min' };
+    let second = null;
     for (const strategy of STRATEGIES) {
-      const raw = filterAll(t.px, width, height, t.bpp, strategy);
-      const size = rank(raw);
-      if (size < pick.size) pick = { raw, size, strategy };
+      const size = rank(filterAll(t.px, width, height, t.bpp, strategy, stride));
+      if (size < first.size) {
+        second = first;
+        first = { size, strategy };
+      } else if (!second || size < second.size) {
+        second = { size, strategy };
+      }
     }
-    ranked.push({ ...t, baseSize: t.size, ...pick });
+    plans.push({ ...t, ...first });
+    if (second) plans.push({ ...t, ...second });
   }
-  ranked.sort((a, b) => a.size - b.size || a.type - b.type);
+  plans.sort((a, b) => a.size - b.size || a.type - b.type || a.strategy - b.strategy);
 
-  // The real writes: zlib at its best on the two best plans picks the plan, zopf then gets one shot at it.
-  let best = null;
-  for (const t of ranked.slice(0, 2)) {
-    const data = squeeze(t.raw);
-    if (!best || data.length < best.data.length) best = { data, t };
+  // The close calls are settled by a short optimal parse of the two cheapest plans, since that is
+  // the compressor that will write the file; only small images pay for it.
+  let chosen = plans[0];
+  const near = plans.filter((p) => p !== chosen && p.size <= chosen.size * 1.05);
+  if (near.length > 0 && (width * chosen.bpp + 1) * height <= 1_400_000) {
+    const a = zopfDeflate(filterAll(chosen.px, width, height, chosen.bpp, chosen.strategy), { iterations: 1, maxChain: 8 });
+    const b = zopfDeflate(filterAll(near[0].px, width, height, near[0].bpp, near[0].strategy), { iterations: 1, maxChain: 8 });
+    if (b && a && b.length < a.length) chosen = near[0];
   }
-  const out = zopfDeflate(best.t.raw, effortFor(best.t.raw.length));
-  if (out && out.length < best.data.length) best = { data: out, t: best.t };
+
+  // The real write: the winning plan's rows in full, then zopf (zlib at its best only if zopf
+  // somehow finds nothing).
+  const raw = filterAll(chosen.px, width, height, chosen.bpp, chosen.strategy);
+  const out = zopfDeflate(raw, effortFor(raw.length));
+  const best = { data: out ?? squeeze(raw), t: chosen };
 
   const { t } = best;
   const chunks = [['IHDR', ihdrOf(width, height, t.type)]];
