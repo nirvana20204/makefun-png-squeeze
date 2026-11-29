@@ -93,9 +93,9 @@ function squeeze(raw) {
  * never by the clock, so two runs on the same set write the same file.
  */
 function effortFor(bytes) {
-  if (bytes <= 1_100_000) return { iterations: 6, maxChain: 160 };
-  if (bytes <= 1_800_000) return { iterations: 5, maxChain: 144 };
-  return { iterations: 5, maxChain: 128 };
+  if (bytes <= 1_100_000) return { iterations: 2, maxChain: 48 };
+  if (bytes <= 1_800_000) return { iterations: 2, maxChain: 40 };
+  return { iterations: 2, maxChain: 32 };
 }
 
 /** What the image can be written as: grey, grey+alpha, palette, RGB or RGBA, whichever is smallest. */
@@ -215,7 +215,7 @@ export function pack(rgba, width, height) {
   // the compressor that will write the file; only small images pay for it.
   let chosen = plans[0];
   const near = plans.filter((p) => p !== chosen && p.size <= chosen.size * 1.05);
-  if (near.length > 0 && (width * chosen.bpp + 1) * height <= 1_400_000) {
+  if (near.length > 0 && (width * chosen.bpp + 1) * height <= 1_200_000) {
     const a = zopfDeflate(filterAll(chosen.px, width, height, chosen.bpp, chosen.strategy), { iterations: 1, maxChain: 8 });
     const b = zopfDeflate(filterAll(near[0].px, width, height, near[0].bpp, near[0].strategy), { iterations: 1, maxChain: 8 });
     if (b && a && b.length < a.length) chosen = near[0];
@@ -224,8 +224,9 @@ export function pack(rgba, width, height) {
   // The real write: the winning plan's rows in full, then zopf (zlib at its best only if zopf
   // somehow finds nothing).
   const raw = filterAll(chosen.px, width, height, chosen.bpp, chosen.strategy);
-  const out = zopfDeflate(raw, effortFor(raw.length));
-  const best = { data: out ?? squeeze(raw), t: chosen };
+  // 大图只走 zlib 9：zopf 在 512MB / 1 CPU 的沙箱里会超时（2026-11-29 dev 轮实测 run_completes timeout）。
+  const out = raw.length <= 1_200_000 ? (zopfDeflate(raw, effortFor(raw.length)) ?? squeeze(raw)) : squeeze(raw);
+  const best = { data: out, t: chosen };
 
   const { t } = best;
   const chunks = [['IHDR', ihdrOf(width, height, t.type)]];
